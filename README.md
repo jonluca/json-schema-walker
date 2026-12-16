@@ -4,42 +4,48 @@ Loosely based on [CloudFlare's json schema tools](https://github.com/cloudflare/
 
 A system that visits schemas in a JSON Schema document and makes callbacks before visiting each schema's subschemas.
 
-Requires Node.js 20 or later.
+Requires Node.js 22.19.0 or later.
 
 ## Usage
 
 ```typescript
 import { Walker } from "json-schema-walker";
-const schema = {
-  // your json schema
-};
-const walker = new Walker<T>();
-await walker.loadSchema(schema, {
-  cloneSchema: true,
-  dereference: false,
-  dereferenceOptions: {
-    dereference: {
-      circular: "ignore",
-    },
+
+const walker = new Walker();
+await walker.loadSchema(
+  {
+    properties: { name: { $ref: "#/definitions/name" }, forbidden: false },
+    definitions: { name: { title: "Name" } },
   },
+  { dereference: true },
+);
+
+await walker.walk((schema) => {
+  if (typeof schema === "object" && schema.title) {
+    schema.title = schema.title.toUpperCase();
+  }
 });
-const convertSchema = (schema) => {
-  // do something with the schema properties
-};
-await walker.walk(convertSchema, walker.vocabularies.DRAFT_07);
 const updatedSchema = walker.rootSchema;
 ```
 
-The vocabulary argument defaults to `walker.vocabularies.DRAFT_07`. Callbacks run synchronously in both walking APIs.
-Each schema object is visited once per walk, including when objects are shared or circular. Boolean schemas (`true` and
-`false`) are visited at each schema location, so callbacks that modify objects should first check `typeof schema === "object"`.
+Both loading methods clone the input by default. Set `cloneSchema: false` to work on the input directly.
+A failed load leaves the previous root selected. If loads overlap, only the most recently started load can replace it.
+
+Both walking methods run callbacks synchronously, visiting each parent before its children. Each walk visits a shared
+or circular object once and visits booleans at each schema location. Even with an explicit object type such as
+`Walker<JSONSchema7>`, check for booleans before modifying a node.
+
+The second argument to `walk` and `walkSync` defaults to `walker.vocabularies.DRAFT_07`.
+Pass a different vocabulary, such as `walker.vocabularies.DRAFT_07_HYPER`, to visit other schema keywords.
 
 ## Circular references
 
-Passing the options
+Set `dereference: true` to resolve references during loading. To keep circular references as pointers
+and resolve the others, use the following options.
 
 ```json
 {
+  "dereference": true,
   "dereferenceOptions": {
     "dereference": {
       "circular": "ignore"
@@ -48,26 +54,20 @@ Passing the options
 }
 ```
 
-will dereference all non-circular references in your schema.
-
 ## Synchronous API
 
-For cases where you don't need `$ref` resolution, you can use the synchronous methods:
+`loadSchemaSync` leaves `$ref` pointers in place. You can also use `walkSync` after an asynchronous
+`loadSchema` has finished resolving references.
 
 ```typescript
 import { Walker } from "json-schema-walker";
-const schema = {
-  // your json schema (without $ref)
-};
-const walker = new Walker<T>();
-walker.loadSchemaSync(schema, {
-  cloneSchema: true, // only option available
+
+const walker = new Walker();
+walker.loadSchemaSync({ items: { title: "Item" } });
+walker.walkSync((schema) => {
+  if (typeof schema === "object") {
+    schema.description = "Visited";
+  }
 });
-const convertSchema = (schema) => {
-  // do something with the schema properties
-};
-walker.walkSync(convertSchema, walker.vocabularies.DRAFT_07);
 const updatedSchema = walker.rootSchema;
 ```
-
-> ⚠️ **Warning**: The synchronous methods (`loadSchemaSync` and `walkSync`) do not support `$ref` resolution. Use the async methods if your schema contains references.

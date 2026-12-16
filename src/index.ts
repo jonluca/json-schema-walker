@@ -1,26 +1,45 @@
 import type { JSONSchema, ParserOptions } from "@apidevtools/json-schema-ref-parser" with {
   "resolution-mode": "import",
 };
-import type { JSONSchema4 } from "json-schema";
-import type { JSONSchema6, JSONSchema7 } from "json-schema";
 
-const NEXT_SCHEMA_KEYWORD: unique symbol = Symbol("NEXT_SCHEMA_KEYWORD");
-const NEXT_LDO_KEYWORD: unique symbol = Symbol("NEXT_LDO_KEYWORD");
+import { dereferenceSchema } from "./dereference.js";
 
 const cloneSchemaValue = <T>(value: T): T => {
-  const structuredCloneFn = (globalThis as typeof globalThis & { structuredClone?: <U>(input: U) => U })
-    .structuredClone;
-
-  if (structuredCloneFn) {
-    return structuredCloneFn(value);
+  const clone = (globalThis as typeof globalThis & { structuredClone?: <U>(input: U) => U }).structuredClone;
+  if (clone) {
+    try {
+      return clone(value);
+    } catch (error) {
+      if (!(error instanceof RangeError)) throw error;
+    }
   }
 
-  return JSON.parse(JSON.stringify(value)) as T;
+  // Native cloning can exhaust the call stack on deeply nested JSON. Map iteration
+  // also visits newly added entries, so each object is copied exactly once.
+  const copies = new Map<ISubSchema, ISubSchema>();
+  const copy = (item: unknown): unknown => {
+    if (!item || typeof item !== "object") return item;
+    if (!copies.has(item)) copies.set(item, Array.isArray(item) ? new Array(item.length) : {});
+    return copies.get(item);
+  };
+  const root = copy(value);
+  for (const [source, target] of copies) {
+    for (const key of Object.keys(source)) {
+      // Define own properties even when a schema names a property "__proto__".
+      Object.defineProperty(target, key, {
+        value: copy(source[key]),
+        writable: true,
+        enumerable: true,
+        configurable: true,
+      });
+    }
+  }
+  return root as T;
 };
 
 export type InputSchema = JSONSchema | boolean;
 
-export type ProcessorFunction<T> = (schema: T) => void;
+export type ProcessorFunction<T> = (schema: T | boolean) => void;
 
 export type ProcessorFunctionInternal = (schema: ISubSchema, keyword: string | number) => void;
 
@@ -36,289 +55,185 @@ export interface OptionsSync {
   cloneSchema?: boolean;
 }
 
-const getLegacyRootReference = (input: Record<string, any>) => {
-  const legacyDialect =
-    !input.$schema || /^https?:\/\/json-schema\.org\/draft-(?:04|06|07)\/schema#?$/.test(input.$schema);
-  return legacyDialect &&
-    typeof input.$ref === "string" &&
-    input.$ref.startsWith("#/definitions/") &&
-    input.definitions &&
-    typeof input.definitions === "object"
-    ? input.$ref
-    : undefined;
+const isObject = (value: unknown): value is ISubSchema =>
+  value !== null && typeof value === "object" && !Array.isArray(value);
+
+const isSchema = (value: unknown): value is InputSchema => typeof value === "boolean" || isObject(value);
+
+const prepareSchema = <T extends InputSchema>(schema: T, clone: boolean): T => {
+  if (!isSchema(schema)) {
+    throw new TypeError("Expected a schema object or boolean");
+  }
+  return clone ? cloneSchemaValue(schema) : schema;
 };
 
-const replaceDocumentRoot = (root: unknown, document: object) => {
-  const pending = [root];
-  const visited = new WeakSet<object>();
-  while (pending.length) {
-    const value = pending.pop();
-    if (!value || typeof value !== "object" || visited.has(value)) {
-      continue;
-    }
-    visited.add(value);
-    for (const key of Object.keys(value)) {
-      const object = value as Record<string, unknown>;
-      if (object[key] === document) {
-        object[key] = root;
-      } else {
-        pending.push(object[key]);
-      }
+type Children = (schema: ISubSchema, keyword: string | number) => Iterable<unknown>;
+const children = Symbol("children");
+
+function* subschemas(schema: ISubSchema, vocabulary: IVocabulary): Generator<unknown> {
+  for (const keyword of Object.keys(schema)) {
+    if (!Object.hasOwn(vocabulary, keyword) || !Object.hasOwn(schema, keyword)) continue;
+    const processor = vocabulary[keyword];
+    if (typeof processor !== "function") continue;
+    const value = schema[keyword];
+    if (value === null || (typeof value !== "object" && typeof value !== "boolean")) continue;
+    if (processor[children]) {
+      yield* processor[children](schema, keyword);
+    } else {
+      processor(schema, keyword);
     }
   }
-};
+}
+
+function* objectOfSchemas(schema: ISubSchema, keyword: string | number) {
+  const map = schema[keyword];
+  if (!isObject(map)) return;
+  for (const key of Object.keys(map)) {
+    if (schema[keyword] !== map) return;
+    if (Object.hasOwn(map, key)) yield map[key];
+  }
+}
+
+function* arrayOfSchemas(schema: ISubSchema, keyword: string | number) {
+  const list = schema[keyword];
+  if (!Array.isArray(list)) return;
+  for (let i = 0; i < list.length; i++) {
+    if (schema[keyword] !== list) return;
+    if (Object.hasOwn(list, i)) yield list[i];
+  }
+}
 
 export class Walker<T extends InputSchema = InputSchema> {
   rootSchema!: T;
   vocabulary!: IVocabulary;
   vocabularies!: Record<string, IVocabulary>;
   walker!: ProcessorFunction<T>;
-  private visitedSchemas = new WeakSet<object>();
+  private visitedSchemas?: WeakSet<object>;
+  private loadVersion = 0;
 
   constructor() {
     this.initVocabulary();
   }
 
   loadSchema = async (schema: T, options?: Options) => {
+    const version = ++this.loadVersion;
     const { cloneSchema = true, dereference = false, dereferenceOptions } = options || {};
-    this.rootSchema = cloneSchema ? cloneSchemaValue(schema) : schema;
-    if (dereference && typeof this.rootSchema === "object") {
-      const { $RefParser } = await import("@apidevtools/json-schema-ref-parser");
-      const parser = new $RefParser();
-      const rootReference = getLegacyRootReference(this.rootSchema as Record<string, any>);
-      if (rootReference) {
-        // Retain the complete document for JSON Pointer lookup, while excluding ignored root siblings
-        // from the referenced schema. A shallow copy also leaves the caller's root $ref intact.
-        const document = { ...this.rootSchema } as Record<string, any>;
-        delete document.$ref;
-        const dereferencedDocument = await parser.dereference(document, dereferenceOptions || {});
-        if (dereferenceOptions?.dereference?.circular === "ignore" && parser.$refs.circular) {
-          // Unresolved circular pointers still need the original document and its definitions.
-          dereferencedDocument.$ref = rootReference;
-          this.rootSchema = dereferencedDocument as T;
-        } else {
-          const root = parser.$refs.get(rootReference);
-          // A nested reference to "#" must point to the selected schema, not its source document.
-          replaceDocumentRoot(root, dereferencedDocument);
-          this.rootSchema = root as T;
-        }
-      } else {
-        this.rootSchema = (await parser.dereference(this.rootSchema, dereferenceOptions || {})) as T;
-      }
+    // Clone once here to retain sharing and cycles even with parser versions that
+    // use JSON serialization for mutateInputSchema: false.
+    const input = prepareSchema(
+      schema,
+      cloneSchema || (dereference && dereferenceOptions?.mutateInputSchema === false),
+    );
+    const root =
+      dereference && typeof input === "object"
+        ? await dereferenceSchema(input, { ...dereferenceOptions, mutateInputSchema: true })
+        : input;
+    // Only publish a successful load if no newer load has started.
+    if (version === this.loadVersion) {
+      this.rootSchema = root as T;
     }
   };
 
   loadSchemaSync = (schema: T, options?: OptionsSync) => {
     const { cloneSchema = true } = options || {};
-    this.rootSchema = cloneSchema ? cloneSchemaValue(schema) : schema;
+    this.loadVersion++;
+    this.rootSchema = prepareSchema(schema, cloneSchema);
   };
 
   walk = async (processor: ProcessorFunction<T>, vocabulary?: IVocabulary) => {
-    this.vocabulary = vocabulary ?? this.vocabularies.DRAFT_07;
-    this.walker = processor;
-    this.visitedSchemas = new WeakSet<object>();
-    if (this.rootSchema && typeof this.rootSchema === "object") {
-      this.visitedSchemas.add(this.rootSchema);
-    }
-    this.walker(this.rootSchema);
-    await this.subschemaWalk(this.rootSchema);
+    this.walkSync(processor, vocabulary);
   };
 
   walkSync = (processor: ProcessorFunction<T>, vocabulary?: IVocabulary) => {
+    if (!isSchema(this.rootSchema)) {
+      throw new TypeError("Load a schema before walking");
+    }
+
+    const previous = { walker: this.walker, vocabulary: this.vocabulary, visitedSchemas: this.visitedSchemas };
     this.vocabulary = vocabulary ?? this.vocabularies.DRAFT_07;
     this.walker = processor;
-    this.visitedSchemas = new WeakSet<object>();
-    if (this.rootSchema && typeof this.rootSchema === "object") {
-      this.visitedSchemas.add(this.rootSchema);
-    }
-    this.walker(this.rootSchema);
-    this.subschemaWalk(this.rootSchema);
-  };
-
-  private isValidSubSchema = (schema: unknown) =>
-    (schema !== null && typeof schema === "object" && !Array.isArray(schema)) || typeof schema === "boolean";
-
-  private applyUserProcessor = (schema: ISubSchema, key: string | number) => {
-    const schemaElement = schema[key];
-    if (!this.isValidSubSchema(schemaElement)) {
-      return;
-    }
-    if (typeof schemaElement === "boolean") {
-      this.walker(schemaElement as T);
-      return;
-    }
-    if (this.visitedSchemas.has(schemaElement)) {
-      return;
-    }
-    this.visitedSchemas.add(schemaElement);
-
-    this.walker(schemaElement);
-    this.subschemaWalk(schemaElement);
-  };
-
-  private subschemaWalk = (schema: InputSchema) => {
-    if (typeof schema === "boolean") {
-      return;
-    }
-    for (const keyword of Object.keys(schema)) {
-      try {
-        this.processSchemaKey(schema, keyword);
-      } catch (e) {
-        if (e !== NEXT_SCHEMA_KEYWORD) {
-          throw e;
-        }
+    this.visitedSchemas = new WeakSet();
+    try {
+      this.visit([this.rootSchema]);
+    } finally {
+      // Restore an enclosing walk, including when a nested callback threw.
+      this.visitedSchemas = previous.visitedSchemas;
+      if (previous.visitedSchemas) {
+        this.walker = previous.walker;
+        this.vocabulary = previous.vocabulary;
       }
     }
   };
 
-  // These are the processors
-  private processSchemaKey = (schema: ISubSchema, keyword: string) => {
-    const value = schema[keyword];
-    if (value === null || (typeof value !== "object" && typeof value !== "boolean")) {
-      return;
-    }
-    if (!Object.hasOwn(this.vocabulary, keyword)) {
-      return;
-    }
-    const processorFunction = this.vocabulary[keyword];
-    if (typeof processorFunction !== "function") {
-      return;
-    }
-    processorFunction(schema, keyword);
-  };
-  private processObjectOfSchemas = (schema: ISubSchema, keyword: string) => {
-    for (const prop of Object.getOwnPropertyNames(schema[keyword])) {
-      this.applyUserProcessor(schema[keyword], prop);
-    }
-  };
-  private processArrayOfSchemas = (schema: ISubSchema, keyword: string) => {
-    if (!Array.isArray(schema[keyword])) {
-      return;
-    }
-    for (let i = 0; i < schema[keyword].length; i++) {
-      this.applyUserProcessor(schema[keyword], i);
-    }
-  };
-  private processDependencies = (schema: ISubSchema, keyword: string) => {
-    for (const prop of Object.getOwnPropertyNames(schema[keyword])) {
-      if (this.isValidSubSchema(schema[keyword][prop])) {
-        this.applyUserProcessor(schema[keyword], prop);
+  private visit(schemas: Iterable<unknown>) {
+    const visited = this.visitedSchemas;
+    if (!visited) throw new Error("A vocabulary processor requires an active walk");
+
+    // Resume each parent lazily, so callbacks can change unvisited children.
+    const stack = [schemas[Symbol.iterator]()];
+    while (stack.length) {
+      const next = stack[stack.length - 1].next();
+      if (next.done) {
+        stack.pop();
+        continue;
+      }
+      const schema: unknown = next.value;
+      if (typeof schema === "boolean") {
+        this.walker(schema);
+      } else if (isObject(schema) && !visited.has(schema)) {
+        visited.add(schema);
+        this.walker(schema as T);
+        stack.push(subschemas(schema, this.vocabulary));
       }
     }
-  };
-  private processSingleOrArrayOfSchemas = (schema: ISubSchema, keyword: string) => {
-    if (this.isValidSubSchema(schema[keyword])) {
-      this.processSingleSchema(schema, keyword);
-    } else {
-      this.processArrayOfSchemas(schema, keyword);
-    }
-  };
+  }
 
-  private processSingleSchema = (schema: ISubSchema, keyword: string) => {
-    this.applyUserProcessor(schema, keyword);
-  };
+  // Built-ins expose their children to the iterative walk, but remain callable
+  // directly by custom vocabulary processors.
+  private processor(getChildren: Children): ProcessorFunctionInternal {
+    const process: ProcessorFunctionInternal = (schema, keyword) => this.visit(getChildren(schema, keyword));
+    return Object.assign(process, { [children]: getChildren });
+  }
 
-  /**
-   * Loop over the links and apply the callbacks, while
-   * handling LDO keyword deletions by catching NEXT_LDO_KEYWORD.
-   */
-  private getProcessLinks = (ldoVocabulary: IVocabulary) => {
-    return (schema: ISubSchema, keyword: string | number) => {
-      if (!Array.isArray(schema[keyword])) {
-        return;
-      }
-      for (const ldo of schema[keyword]) {
-        if (!ldo || typeof ldo !== "object" || Array.isArray(ldo)) {
-          continue;
-        }
-        for (const key of Object.keys(ldo)) {
-          try {
-            if (Object.hasOwn(ldoVocabulary, key) && typeof ldoVocabulary[key] === "function") {
-              ldoVocabulary[key](ldo, key);
-            }
-          } catch (e) {
-            if (e !== NEXT_LDO_KEYWORD) {
-              throw e;
-            }
-          }
-        }
-      }
-    };
-  };
-
-  // vocabulary initialization
   private initVocabulary = () => {
+    const single = this.processor((schema, keyword) => [schema[keyword]]);
+    const map = this.processor(objectOfSchemas);
+    const array = this.processor(arrayOfSchemas);
+    const items = this.processor((schema, keyword) =>
+      Array.isArray(schema[keyword]) ? arrayOfSchemas(schema, keyword) : [schema[keyword]],
+    );
+    const links = (vocabulary: IVocabulary) =>
+      this.processor(function* (schema, keyword) {
+        for (const link of arrayOfSchemas(schema, keyword)) {
+          if (isObject(link)) yield* subschemas(link, vocabulary);
+        }
+      });
+
     const DRAFT_04 = {
-      properties: this.processObjectOfSchemas,
-      patternProperties: this.processObjectOfSchemas,
-      definitions: this.processObjectOfSchemas,
-      additionalProperties: this.processSingleSchema,
-      dependencies: this.processDependencies,
-      items: this.processSingleOrArrayOfSchemas,
-      additionalItems: this.processSingleSchema,
-      allOf: this.processArrayOfSchemas,
-      anyOf: this.processArrayOfSchemas,
-      oneOf: this.processArrayOfSchemas,
-      not: this.processSingleSchema,
-    } as Record<keyof JSONSchema4, ProcessorFunctionInternal>;
-
-    /**
-     * LDO keywords call _apply directly as they have a different
-     * mapping from the schema keyword into the path that _apply
-     * expects.  This is done in the function returned from
-     * _getProcessLinks();
-     */
-    const DRAFT_04_HYPER_LDO = {
-      schema: this.applyUserProcessor,
-      targetSchema: this.applyUserProcessor,
+      properties: map,
+      patternProperties: map,
+      definitions: map,
+      additionalProperties: single,
+      dependencies: map,
+      items,
+      additionalItems: single,
+      allOf: array,
+      anyOf: array,
+      oneOf: array,
+      not: single,
     };
+    const DRAFT_04_HYPER_LDO = { schema: single, targetSchema: single };
+    const DRAFT_04_HYPER = { ...DRAFT_04, links: links(DRAFT_04_HYPER_LDO) };
 
-    const DRAFT_04_HYPER = {
-      ...DRAFT_04,
-      links: this.getProcessLinks(DRAFT_04_HYPER_LDO),
-    } as Record<string, ProcessorFunctionInternal>;
+    const DRAFT_06 = { ...DRAFT_04, propertyNames: single, contains: single };
+    const DRAFT_06_HYPER_LDO = { hrefSchema: single, targetSchema: single, submissionSchema: single };
+    const DRAFT_06_HYPER = { ...DRAFT_06, links: links(DRAFT_06_HYPER_LDO) };
 
-    const DRAFT_06 = {
-      ...DRAFT_04,
-      propertyNames: this.processSingleSchema,
-      contains: this.processSingleSchema,
-    } as Record<keyof JSONSchema6, ProcessorFunctionInternal>;
+    const DRAFT_07 = { ...DRAFT_06, if: single, then: single, else: single };
+    const DRAFT_07_HYPER_LDO = { ...DRAFT_06_HYPER_LDO, headerSchema: single };
+    const DRAFT_07_HYPER = { ...DRAFT_07, links: links(DRAFT_07_HYPER_LDO) };
 
-    const DRAFT_06_HYPER_LDO = {
-      hrefSchema: this.applyUserProcessor,
-      targetSchema: this.applyUserProcessor,
-      submissionSchema: this.applyUserProcessor,
-    };
-
-    const DRAFT_06_HYPER = {
-      ...DRAFT_06,
-      links: this.getProcessLinks(DRAFT_06_HYPER_LDO),
-    } as Record<keyof JSONSchema6, ProcessorFunctionInternal>;
-
-    const DRAFT_07 = {
-      ...DRAFT_06,
-      if: this.processSingleSchema,
-      then: this.processSingleSchema,
-      else: this.processSingleSchema,
-    } as Record<keyof JSONSchema7, ProcessorFunctionInternal>;
-
-    const DRAFT_07_HYPER_LDO = {
-      ...DRAFT_06_HYPER_LDO,
-      headerSchema: this.applyUserProcessor,
-    } as Record<string, ProcessorFunctionInternal>;
-
-    const DRAFT_07_HYPER = {
-      ...DRAFT_07,
-      links: this.getProcessLinks(DRAFT_07_HYPER_LDO),
-    } as Record<string, ProcessorFunctionInternal>;
-
-    const CLOUDFLARE_DOCA = {
-      ...DRAFT_04,
-      links: this.getProcessLinks({
-        ...DRAFT_04_HYPER_LDO,
-        ...DRAFT_07_HYPER_LDO,
-      }),
-    } as Record<string, ProcessorFunctionInternal>;
+    const CLOUDFLARE_DOCA = { ...DRAFT_04, links: links({ ...DRAFT_04_HYPER_LDO, ...DRAFT_07_HYPER_LDO }) };
     this.vocabularies = {
       DRAFT_04,
       DRAFT_04_HYPER,
